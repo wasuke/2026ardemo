@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <title>壁に板を貼るAR</title>
+  <title>壁に板を貼るAR / iPhone対応版</title>
   <style>
     :root {
       --bg: #0f1115;
@@ -248,8 +248,8 @@
       <div class="panel">
         <h1>板の種類を選んでください</h1>
         <p>
-          5種類の板から1つ選びます。実行を押すと、背面カメラを使ったAR画面に切り替わります。
-          AR画面では壁を探し、見つかったら板を貼り付けます。
+          5種類の板から1つ選びます。実行を押すと、端末に応じて画面が切り替わります。
+          Android の Chrome 系では WebXR を使った壁貼りAR、iPhone では背面カメラ上に板を重ねる簡易ARを使います。
         </p>
       </div>
 
@@ -261,13 +261,15 @@
         <button id="runButton" disabled>実行</button>
         <div class="panel" style="padding: 12px 14px;">
           <p>
-            使う環境は、WebXR対応ブラウザが前提です。まずは Android の Chrome 系で試す想定です。
+            Android の Chrome 系では壁の検出を使います。iPhone では WebXR の代わりに、背面カメラ映像の上へ板を重ねて位置・大きさ・回転を調整する方式です。
           </p>
         </div>
       </div>
     </section>
 
     <section id="arScreen">
+      <video id="fallbackCamera" autoplay playsinline muted class="hidden" style="position:absolute; inset:0; width:100%; height:100%; object-fit:cover; background:#000;"></video>
+      <div id="fallbackPlate" class="hidden" style="position:absolute; left:50%; top:50%; width:42vw; max-width:260px; aspect-ratio:16/10; transform:translate(-50%,-50%) rotate(0deg); transform-origin:center center; border:8px solid rgba(17,17,17,0.96); border-radius:10px; box-shadow:0 10px 24px rgba(0,0,0,0.35);"></div>
       <div id="overlay">
         <div class="topBar">
           <div id="statusLabel" class="statusPill">壁を探しています…</div>
@@ -284,6 +286,9 @@
         <div class="bottomBar">
           <button id="placeButton" disabled>ここに貼る</button>
           <button id="clearButton" class="smallButton">消す</button>
+          <button id="biggerButton" class="smallButton hidden">大きく</button>
+          <button id="smallerButton" class="smallButton hidden">小さく</button>
+          <button id="rotateButton" class="smallButton hidden">回転</button>
         </div>
       </div>
     </section>
@@ -319,6 +324,11 @@
     const clearButton = document.getElementById('clearButton');
     const backButton = document.getElementById('backButton');
     const centerHint = document.getElementById('centerHint');
+    const fallbackCamera = document.getElementById('fallbackCamera');
+    const fallbackPlate = document.getElementById('fallbackPlate');
+    const biggerButton = document.getElementById('biggerButton');
+    const smallerButton = document.getElementById('smallerButton');
+    const rotateButton = document.getElementById('rotateButton');
 
     let selectedPlate = null;
 
@@ -332,6 +342,13 @@
     let placedObjects = [];
     let arButton = null;
     let xrStarted = false;
+    let fallbackMode = false;
+    let fallbackStream = null;
+    let fallbackScale = 1;
+    let fallbackRotation = 0;
+    let fallbackDragging = false;
+    let fallbackDragOffsetX = 0;
+    let fallbackDragOffsetY = 0;
 
     const tempMatrix = new THREE.Matrix4();
     const tempPos = new THREE.Vector3();
@@ -361,6 +378,10 @@
       clearButton.addEventListener('click', clearPlacedObjects);
       backButton.addEventListener('click', backToStart);
       placeButton.addEventListener('click', placePlateAtReticle);
+      biggerButton.addEventListener('click', () => resizeFallbackPlate(1.15));
+      smallerButton.addEventListener('click', () => resizeFallbackPlate(1 / 1.15));
+      rotateButton.addEventListener('click', () => rotateFallbackPlate(15));
+      setupFallbackGestures();
     }
 
     function selectPlate(plateId) {
@@ -376,21 +397,35 @@
 
       startScreen.style.display = 'none';
       arScreen.style.display = 'block';
+      applySelectedPlateToFallback();
+
+      const isIPhoneLike = /iPhone|iPad|iPod/i.test(navigator.userAgent) ||
+        (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+
+      if (isIPhoneLike) {
+        await startFallbackCameraMode();
+        return;
+      }
 
       if (!navigator.xr) {
-        statusLabel.textContent = 'この端末のブラウザでは WebXR が使えません。';
-        placeButton.disabled = true;
-        centerHint.classList.remove('hidden');
+        statusLabel.textContent = 'この端末では WebXR が使えないため、簡易カメラモードに切り替えます。';
+        await startFallbackCameraMode();
         return;
       }
 
       const supported = await navigator.xr.isSessionSupported('immersive-ar').catch(() => false);
       if (!supported) {
-        statusLabel.textContent = 'immersive-ar に対応していません。Android Chrome 系で試してください。';
-        placeButton.disabled = true;
-        centerHint.classList.remove('hidden');
+        statusLabel.textContent = 'immersive-ar に未対応のため、簡易カメラモードに切り替えます。';
+        await startFallbackCameraMode();
         return;
       }
+
+      fallbackMode = false;
+      fallbackCamera.classList.add('hidden');
+      fallbackPlate.classList.add('hidden');
+      biggerButton.classList.add('hidden');
+      smallerButton.classList.add('hidden');
+      rotateButton.classList.add('hidden');
 
       if (!renderer) {
         initThree();
@@ -619,6 +654,12 @@
     }
 
     function clearPlacedObjects() {
+      if (fallbackMode) {
+        resetFallbackPlatePosition();
+        statusLabel.textContent = '板の位置を中央に戻しました';
+        return;
+      }
+
       for (const obj of placedObjects) {
         scene?.remove(obj);
         obj.traverse((child) => {
@@ -633,13 +674,111 @@
       statusLabel.textContent = '貼った板を消しました';
     }
 
+    async function startFallbackCameraMode() {
+      fallbackMode = true;
+      if (renderer?.domElement) renderer.domElement.style.display = 'none';
+      centerHint.classList.add('hidden');
+      placeButton.disabled = false;
+      placeButton.textContent = '板を表示';
+      biggerButton.classList.remove('hidden');
+      smallerButton.classList.remove('hidden');
+      rotateButton.classList.remove('hidden');
+      applySelectedPlateToFallback();
+      resetFallbackPlatePosition();
+      fallbackPlate.classList.remove('hidden');
+
+      try {
+        if (!fallbackStream) {
+          fallbackStream = await navigator.mediaDevices.getUserMedia({
+            video: { facingMode: { ideal: 'environment' } },
+            audio: false
+          });
+        }
+        fallbackCamera.srcObject = fallbackStream;
+        fallbackCamera.classList.remove('hidden');
+        await fallbackCamera.play().catch(() => {});
+        statusLabel.textContent = 'iPhone簡易ARモード・板をドラッグして位置を調整できます';
+      } catch (err) {
+        statusLabel.textContent = 'カメラを起動できませんでした。権限設定を確認してください。';
+      }
+    }
+
+    function applySelectedPlateToFallback() {
+      const plate = selectedPlate || PLATES[0];
+      fallbackPlate.style.background = plate.color;
+    }
+
+    function resetFallbackPlatePosition() {
+      fallbackScale = 1;
+      fallbackRotation = 0;
+      fallbackPlate.style.left = '50%';
+      fallbackPlate.style.top = '50%';
+      updateFallbackPlateTransform();
+    }
+
+    function updateFallbackPlateTransform() {
+      fallbackPlate.style.transform = `translate(-50%, -50%) scale(${fallbackScale}) rotate(${fallbackRotation}deg)`;
+    }
+
+    function resizeFallbackPlate(multiplier) {
+      if (!fallbackMode) return;
+      fallbackScale = Math.max(0.4, Math.min(2.4, fallbackScale * multiplier));
+      updateFallbackPlateTransform();
+    }
+
+    function rotateFallbackPlate(deltaDeg) {
+      if (!fallbackMode) return;
+      fallbackRotation = (fallbackRotation + deltaDeg) % 360;
+      updateFallbackPlateTransform();
+    }
+
+    function setupFallbackGestures() {
+      const startDrag = (clientX, clientY) => {
+        if (!fallbackMode) return;
+        fallbackDragging = true;
+        const rect = fallbackPlate.getBoundingClientRect();
+        fallbackDragOffsetX = clientX - (rect.left + rect.width / 2);
+        fallbackDragOffsetY = clientY - (rect.top + rect.height / 2);
+      };
+
+      const moveDrag = (clientX, clientY) => {
+        if (!fallbackMode || !fallbackDragging) return;
+        fallbackPlate.style.left = `${clientX - fallbackDragOffsetX}px`;
+        fallbackPlate.style.top = `${clientY - fallbackDragOffsetY}px`;
+      };
+
+      const endDrag = () => {
+        fallbackDragging = false;
+      };
+
+      fallbackPlate.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        startDrag(e.clientX, e.clientY);
+      });
+      window.addEventListener('pointermove', (e) => moveDrag(e.clientX, e.clientY));
+      window.addEventListener('pointerup', endDrag);
+      window.addEventListener('pointercancel', endDrag);
+    }
+
     function backToStart() {
       const session = renderer?.xr?.getSession?.();
       if (session) session.end();
+      if (fallbackStream) {
+        fallbackStream.getTracks().forEach((track) => track.stop());
+        fallbackStream = null;
+      }
+      fallbackMode = false;
+      fallbackCamera.classList.add('hidden');
+      fallbackPlate.classList.add('hidden');
+      biggerButton.classList.add('hidden');
+      smallerButton.classList.add('hidden');
+      rotateButton.classList.add('hidden');
+      if (renderer?.domElement) renderer.domElement.style.display = '';
       arScreen.style.display = 'none';
       startScreen.style.display = 'grid';
       statusLabel.textContent = '壁を探しています…';
       placeButton.disabled = true;
+      placeButton.textContent = 'ここに貼る';
       centerHint.classList.remove('hidden');
     }
   </script>
