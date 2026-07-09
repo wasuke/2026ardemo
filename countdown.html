@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<title>カウントダウン時計</title>
+
+<style>
+body{
+    margin:0;
+    width:100vw;
+    height:100vh;
+    display:flex;
+    justify-content:center;
+    align-items:center;
+    background:#111;
+    color:#fff;
+    font-family:"Yu Gothic","Meiryo",sans-serif;
+}
+
+.box{
+    text-align:center;
+}
+
+.title{
+    font-size:2rem;
+    margin-bottom:25px;
+}
+
+#countdown{
+    font-size:5rem;
+    font-weight:bold;
+    letter-spacing:0.05em;
+}
+</style>
+</head>
+
+<body>
+
+<div class="box">
+    <div class="title">日本時間 2026年7月12日（日）12:00まで</div>
+    <div id="countdown">読み込み中...</div>
+</div>
+
+<script>
+const targetTime = new Date("2026-07-12T12:00:00+09:00").getTime();
+
+function updateCountdown() {
+    const now = Date.now();
+    const diff = targetTime - now;
+
+    if (diff <= 0) {
+        document.getElementById("countdown").textContent = "0時間 0分 0秒";
+        clearInterval(timer);
+        return;
+    }
+
+    const totalHours = Math.floor(diff / (1000 * 60 * 60));
+    const minutes = Math.floor((diff % (1000 * 60 * 60)) / (1000 * 60));
+    const seconds = Math.floor((diff % (1000 * 60)) / 1000);
+
+    document.getElementById("countdown").textContent =
+        `${totalHours}時間 ${String(minutes).padStart(2,"0")}分 ${String(seconds).padStart(2,"0")}秒`;
+}
+
+updateCountdown();
+const timer = setInterval(updateCountdown, 1000);
+</script>
+
+</body>
+</html>
